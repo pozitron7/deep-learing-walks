@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Deep Tech Walk Tutor (GPT-6.3 Astra)</title>
+  <title>Deep Tech Walk Tutor (Gemini Helium)</title>
   <style>
     :root { --bg: #0f1115; --card: #1a1d24; --accent: #3b82f6; --danger: #ef4444; --text: #f3f4f6; --muted: #9ca3af; }
     * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
@@ -11,7 +11,7 @@
     h1 { font-size: 1.25rem; margin: 0 0 12px 0; }
     .card { background: var(--card); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
     label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 4px; }
-    input, textarea, select { width: 100%; background: #0f1115; color: var(--text); border: 1px solid #374151; border-radius: 8px; padding: 10px; font-size: 0.95rem; margin-bottom: 10px; }
+    input, select { width: 100%; background: #0f1115; color: var(--text); border: 1px solid #374151; border-radius: 8px; padding: 10px; font-size: 0.95rem; margin-bottom: 10px; }
     button { width: 100%; padding: 16px; border: none; border-radius: 12px; font-size: 1.1rem; font-weight: 600; cursor: pointer; }
     #toggleBtn { background: var(--accent); color: white; }
     #toggleBtn.active { background: var(--danger); }
@@ -24,17 +24,19 @@
   </style>
 </head>
 <body>
-  <h1>Deep Tech Walk Tutor</h1>
+  <h1>Deep Tech Walk Tutor (Gemini)</h1>
 
   <div class="card">
-    <label for="apiKey">OpenAI API Key (stored only in your browser)</label>
-    <input id="apiKey" type="password" placeholder="sk-..." />
+    <label for="apiKey">Gemini API Key (Google AI Studio — stored locally)</label>
+    <input id="apiKey" type="password" placeholder="AIza..." />
 
     <label for="model">Model</label>
-    <select id="model">
-      <option value="gpt-6.3-astra">gpt-6.3-astra (Latest Reasoning)</option>
-      <option value="gpt-4.1">gpt-4.1 (Fallback)</option>
-    </select>
+    <input id="model" type="text" value="gemini-helium" list="modelOptions" />
+    <datalist id="modelOptions">
+      <option value="gemini-helium">Gemini Helium (Fast &amp; Cheap)</option>
+      <option value="gemini-argon">Gemini Argon</option>
+      <option value="gemini-carbon">Gemini Carbon</option>
+    </datalist>
 
     <label for="topic">Session Topic</label>
     <input id="topic" type="text" value="End-to-end LLM training: pre-training objective, distributed parallelism (TP/PP/ZeRO/FSDP), optimizer states, Chinchilla scaling, SFT, and RLHF/DPO/GRPO" />
@@ -66,7 +68,7 @@ Interaction Protocol:
     let isSpeaking = false;
     let isWaitingAPI = false;
     let transcriptBuffer = "";
-    let previousResponseId = null;
+    let conversationHistory = [];
     let recognition = null;
     let wakeLock = null;
 
@@ -78,9 +80,8 @@ Interaction Protocol:
     const bufferBox = document.getElementById("bufferBox");
     const logEl = document.getElementById("log");
 
-    // Load saved key
-    apiKeyEl.value = localStorage.getItem("openai_api_key") || "";
-    apiKeyEl.addEventListener("change", () => localStorage.setItem("openai_api_key", apiKeyEl.value.trim()));
+    apiKeyEl.value = localStorage.getItem("gemini_api_key") || "";
+    apiKeyEl.addEventListener("change", () => localStorage.setItem("gemini_api_key", apiKeyEl.value.trim()));
 
     function appendLog(role, text) {
       const div = document.createElement("div");
@@ -119,16 +120,15 @@ Interaction Protocol:
         const combined = (transcriptBuffer + " " + interim).trim();
         bufferBox.textContent = combined || "Listening... (end your thought with 'over')";
 
-        // Check for trigger word "over" at the end of a finalized segment
+        // Strict trigger: only send when transcript ends with "over"
         if (/\bover[.!?]?$/i.test(transcriptBuffer.trim())) {
           const userTurn = transcriptBuffer.trim().replace(/\bover[.!?]?$/i, "").trim();
           transcriptBuffer = "";
-          if (userTurn.length > 0) sendToAstra(userTurn);
+          if (userTurn.length > 0) sendToGemini(userTurn);
         }
       };
 
       rec.onend = () => {
-        // Automatically restart listening after pauses while walking
         if (isRunning && !isSpeaking && !isWaitingAPI) {
           try { rec.start(); } catch (_) {}
         }
@@ -143,42 +143,52 @@ Interaction Protocol:
       return rec;
     }
 
-    async function sendToAstra(userText) {
+    async function sendToGemini(userText) {
       isWaitingAPI = true;
       try { recognition?.stop(); } catch (_) {}
       appendLog("user", userText);
-      setStatus("Thinking (" + modelEl.value + ")...");
-      bufferBox.textContent = "Waiting for model response...";
+      const modelId = modelEl.value.trim() || "gemini-helium";
+      setStatus(`Thinking (${modelId})...`);
+      bufferBox.textContent = "Waiting for Gemini response...";
 
-      const body = {
-        model: modelEl.value,
-        instructions: SYSTEM_PROMPT,
-        input: userText
-      };
-      if (previousResponseId) body.previous_response_id = previousResponseId;
+      conversationHistory.push({
+        role: "user",
+        parts: [{ text: userText }]
+      });
+
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
 
       try {
-        const res = await fetch("https://api.openai.com/v1/responses", {
+        const res = await fetch(url, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "Authorization": "Bearer " + apiKeyEl.value.trim()
+            "x-goog-api-key": apiKeyEl.value.trim()
           },
-          body: JSON.stringify(body)
+          body: JSON.stringify({
+            system_instruction: {
+              parts: [{ text: SYSTEM_PROMPT }]
+            },
+            contents: conversationHistory
+          })
         });
 
         const data = await res.json();
-        if (!res.ok) throw new Error(data.error?.message || "API Error");
+        if (!res.ok) throw new Error(data.error?.message || "Gemini API Error");
 
-        previousResponseId = data.id;
-        // Extract text from Responses API payload
-        const replyText = data.output_text ||
-          data.output?.flatMap(o => o.content || []).map(c => c.text || "").join(" ") ||
+        const replyText =
+          data.candidates?.[0]?.content?.parts?.map(p => p.text || "").join(" ").trim() ||
           "No text returned.";
+
+        conversationHistory.push({
+          role: "model",
+          parts: [{ text: replyText }]
+        });
 
         appendLog("ai", replyText);
         speak(replyText);
       } catch (err) {
+        conversationHistory.pop(); // Keep history consistent on error
         setStatus("Error: " + err.message);
         isWaitingAPI = false;
         if (isRunning) try { recognition?.start(); } catch (_) {}
@@ -207,16 +217,16 @@ Interaction Protocol:
     }
 
     toggleBtn.addEventListener("click", async () => {
-      if (!apiKeyEl.value.trim()) { alert("Enter your OpenAI API key first."); return; }
+      if (!apiKeyEl.value.trim()) { alert("Enter your Gemini API key first."); return; }
 
       if (!isRunning) {
         isRunning = true;
+        conversationHistory = [];
         toggleBtn.textContent = "Stop Session";
         toggleBtn.classList.add("active");
         await requestWakeLock();
         recognition = setupRecognition();
-        // Seed topic immediately on start
-        sendToAstra(`Topic for this session: ${topicEl.value}. Outline our roadmap in two sentences, then deliver step 1 and ask a sharp check-question.`);
+        sendToGemini(`Topic for this session: ${topicEl.value}. Outline our roadmap in two sentences, then deliver step 1 and ask a sharp check-question.`);
       } else {
         isRunning = false;
         toggleBtn.textContent = "Start Walk Session";
