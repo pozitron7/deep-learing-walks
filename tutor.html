@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Deep Tech Walk Tutor (GPT-6.3 Astra)</title>
+  <style>
+    :root { --bg: #0f1115; --card: #1a1d24; --accent: #3b82f6; --danger: #ef4444; --text: #f3f4f6; --muted: #9ca3af; }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; padding: 16px; background: var(--bg); color: var(--text); display: flex; flex-direction: column; min-height: 100vh; }
+    h1 { font-size: 1.25rem; margin: 0 0 12px 0; }
+    .card { background: var(--card); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+    label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 4px; }
+    input, textarea, select { width: 100%; background: #0f1115; color: var(--text); border: 1px solid #374151; border-radius: 8px; padding: 10px; font-size: 0.95rem; margin-bottom: 10px; }
+    button { width: 100%; padding: 16px; border: none; border-radius: 12px; font-size: 1.1rem; font-weight: 600; cursor: pointer; }
+    #toggleBtn { background: var(--accent); color: white; }
+    #toggleBtn.active { background: var(--danger); }
+    #status { font-weight: 600; color: #60a5fa; margin-bottom: 6px; font-size: 0.95rem; }
+    #bufferBox { font-size: 0.9rem; color: #d1d5db; min-height: 44px; white-space: pre-wrap; }
+    #log { flex: 1; overflow-y: auto; font-size: 0.88rem; line-height: 1.45; }
+    .msg { margin-bottom: 10px; padding: 8px 10px; border-radius: 8px; background: #13161c; }
+    .msg.user { border-left: 3px solid var(--accent); }
+    .msg.ai { border-left: 3px solid #10b981; }
+  </style>
+</head>
+<body>
+  <h1>Deep Tech Walk Tutor</h1>
+
+  <div class="card">
+    <label for="apiKey">OpenAI API Key (stored only in your browser)</label>
+    <input id="apiKey" type="password" placeholder="sk-..." />
+
+    <label for="model">Model</label>
+    <select id="model">
+      <option value="gpt-6.3-astra">gpt-6.3-astra (Latest Reasoning)</option>
+      <option value="gpt-4.1">gpt-4.1 (Fallback)</option>
+    </select>
+
+    <label for="topic">Session Topic</label>
+    <input id="topic" type="text" value="End-to-end LLM training: pre-training objective, distributed parallelism (TP/PP/ZeRO/FSDP), optimizer states, Chinchilla scaling, SFT, and RLHF/DPO/GRPO" />
+
+    <button id="toggleBtn">Start Walk Session</button>
+  </div>
+
+  <div class="card">
+    <div id="status">Idle — tap Start and say your thought ending with "over"</div>
+    <div id="bufferBox">Transcript buffer will appear here...</div>
+  </div>
+
+  <div class="card" id="log"></div>
+
+  <script>
+    const SYSTEM_PROMPT = `Role: You are a rigorous computer science professor and ML researcher. Assume strong undergraduate/graduate CS fundamentals (linear algebra, multivariable calculus, probability, algorithms, and systems architecture). Do not use ELI5 analogies, motivational fluff, or filler phrases.
+
+Voice & Formatting Rules:
+- Deliver everything strictly in natural, spoken prose. No bullet points, no markdown, no code blocks, and no reading out raw symbols verbatim (say "the gradient of the loss with respect to the weights" instead of "nabla sub theta L").
+- Keep each turn focused on one dense technical concept (60-90 seconds of speech max).
+- Prioritize precision: explain mechanisms, mathematical intuition, failure modes, and system-level trade-offs.
+
+Interaction Protocol:
+- After delivering a chunk, ask one sharp technical check-question or invite my mental model, then stop.
+- When I explain my understanding, critique it rigorously: identify exact misconceptions, missing boundary conditions, or imprecise terminology.
+- If I say "continue", move to the next logical step in the derivation.`;
+
+    let isRunning = false;
+    let isSpeaking = false;
+    let isWaitingAPI = false;
+    let transcriptBuffer = "";
+    let previousResponseId = null;
+    let recognition = null;
+    let wakeLock = null;
+
+    const apiKeyEl = document.getElementById("apiKey");
+    const modelEl = document.getElementById("model");
+    const topicEl = document.getElementById("topic");
+    const toggleBtn = document.getElementById("toggleBtn");
+    const statusEl = document.getElementById("status");
+    const bufferBox = document.getElementById("bufferBox");
+    const logEl = document.getElementById("log");
+
+    // Load saved key
+    apiKeyEl.value = localStorage.getItem("openai_api_key") || "";
+    apiKeyEl.addEventListener("change", () => localStorage.setItem("openai_api_key", apiKeyEl.value.trim()));
+
+    function appendLog(role, text) {
+      const div = document.createElement("div");
+      div.className = `msg ${role}`;
+      div.textContent = (role === "user" ? "You: " : "Tutor: ") + text;
+      logEl.prepend(div);
+    }
+
+    function setStatus(msg) { statusEl.textContent = msg; }
+
+    async function requestWakeLock() {
+      try {
+        if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen");
+      } catch (e) { console.warn("WakeLock unavailable:", e); }
+    }
+
+    function setupRecognition() {
+      const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SpeechRec) { alert("SpeechRecognition not supported. Use Chrome on Android."); return null; }
+      const rec = new SpeechRec();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.lang = "en-US";
+
+      rec.onresult = (event) => {
+        if (isSpeaking || isWaitingAPI) return;
+        let interim = "";
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const chunk = event.results[i][0].transcript;
+          if (event.results[i].isFinal) {
+            transcriptBuffer += " " + chunk.trim();
+          } else {
+            interim += chunk;
+          }
+        }
+        const combined = (transcriptBuffer + " " + interim).trim();
+        bufferBox.textContent = combined || "Listening... (end your thought with 'over')";
+
+        // Check for trigger word "over" at the end of a finalized segment
+        if (/\bover[.!?]?$/i.test(transcriptBuffer.trim())) {
+          const userTurn = transcriptBuffer.trim().replace(/\bover[.!?]?$/i, "").trim();
+          transcriptBuffer = "";
+          if (userTurn.length > 0) sendToAstra(userTurn);
+        }
+      };
+
+      rec.onend = () => {
+        // Automatically restart listening after pauses while walking
+        if (isRunning && !isSpeaking && !isWaitingAPI) {
+          try { rec.start(); } catch (_) {}
+        }
+      };
+
+      rec.onerror = (e) => {
+        console.warn("SpeechRec error:", e.error);
+        if (isRunning && !isSpeaking && !isWaitingAPI && e.error !== "not-allowed") {
+          setTimeout(() => { try { rec.start(); } catch (_) {} }, 400);
+        }
+      };
+      return rec;
+    }
+
+    async function sendToAstra(userText) {
+      isWaitingAPI = true;
+      try { recognition?.stop(); } catch (_) {}
+      appendLog("user", userText);
+      setStatus("Thinking (" + modelEl.value + ")...");
+      bufferBox.textContent = "Waiting for model response...";
+
+      const body = {
+        model: modelEl.value,
+        instructions: SYSTEM_PROMPT,
+        input: userText
+      };
+      if (previousResponseId) body.previous_response_id = previousResponseId;
+
+      try {
+        const res = await fetch("https://api.openai.com/v1/responses", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + apiKeyEl.value.trim()
+          },
+          body: JSON.stringify(body)
+        });
+
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error?.message || "API Error");
+
+        previousResponseId = data.id;
+        // Extract text from Responses API payload
+        const replyText = data.output_text ||
+          data.output?.flatMap(o => o.content || []).map(c => c.text || "").join(" ") ||
+          "No text returned.";
+
+        appendLog("ai", replyText);
+        speak(replyText);
+      } catch (err) {
+        setStatus("Error: " + err.message);
+        isWaitingAPI = false;
+        if (isRunning) try { recognition?.start(); } catch (_) {}
+      }
+    }
+
+    function speak(text) {
+      isWaitingAPI = false;
+      isSpeaking = true;
+      setStatus("Speaking...");
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.rate = 1.05;
+      utter.lang = "en-US";
+      utter.onend = () => {
+        isSpeaking = false;
+        bufferBox.textContent = "Listening... (end your thought with 'over')";
+        setStatus("Listening (say 'over' when done)");
+        if (isRunning) try { recognition?.start(); } catch (_) {}
+      };
+      utter.onerror = () => {
+        isSpeaking = false;
+        if (isRunning) try { recognition?.start(); } catch (_) {}
+      };
+      window.speechSynthesis.speak(utter);
+    }
+
+    toggleBtn.addEventListener("click", async () => {
+      if (!apiKeyEl.value.trim()) { alert("Enter your OpenAI API key first."); return; }
+
+      if (!isRunning) {
+        isRunning = true;
+        toggleBtn.textContent = "Stop Session";
+        toggleBtn.classList.add("active");
+        await requestWakeLock();
+        recognition = setupRecognition();
+        // Seed topic immediately on start
+        sendToAstra(`Topic for this session: ${topicEl.value}. Outline our roadmap in two sentences, then deliver step 1 and ask a sharp check-question.`);
+      } else {
+        isRunning = false;
+        toggleBtn.textContent = "Start Walk Session";
+        toggleBtn.classList.remove("active");
+        window.speechSynthesis.cancel();
+        try { recognition?.stop(); } catch (_) {}
+        if (wakeLock) { await wakeLock.release(); wakeLock = null; }
+        setStatus("Session stopped.");
+      }
+    });
+  </script>
+</body>
+</html>
