@@ -12,6 +12,9 @@
     .card { background: var(--card); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
     label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 4px; }
     input, select { width: 100%; background: #0f1115; color: var(--text); border: 1px solid #374151; border-radius: 8px; padding: 10px; font-size: 0.95rem; margin-bottom: 10px; }
+    input[type="range"] { padding: 0; margin-top: 4px; }
+    .row { display: flex; gap: 10px; align-items: center; }
+    .row > div { flex: 1; }
     button { width: 100%; padding: 16px; border: none; border-radius: 12px; font-size: 1.1rem; font-weight: 600; cursor: pointer; }
     #toggleBtn { background: var(--accent); color: white; }
     #toggleBtn.active { background: var(--danger); }
@@ -27,7 +30,7 @@
   <h1>Deep Tech Walk Tutor (Gemini)</h1>
 
   <div class="card">
-    <label for="apiKey">Gemini API Key (Google AI Studio — stored locally)</label>
+    <label for="apiKey">Gemini API Key (stored locally)</label>
     <input id="apiKey" type="password" placeholder="AIza..." />
 
     <label for="model">Model</label>
@@ -37,6 +40,17 @@
       <option value="gemini-argon">Gemini Argon</option>
       <option value="gemini-carbon">Gemini Carbon</option>
     </datalist>
+
+    <div class="row">
+      <div>
+        <label for="voiceSelect">Voice (auto-picks natural)</label>
+        <select id="voiceSelect"></select>
+      </div>
+      <div style="max-width: 110px;">
+        <label for="rateSlider">Speed: <span id="rateVal">0.90</span>x</label>
+        <input id="rateSlider" type="range" min="0.75" max="1.25" step="0.05" value="0.90" />
+      </div>
+    </div>
 
     <label for="topic">Session Topic</label>
     <input id="topic" type="text" value="End-to-end LLM training: pre-training objective, distributed parallelism (TP/PP/ZeRO/FSDP), optimizer states, Chinchilla scaling, SFT, and RLHF/DPO/GRPO" />
@@ -52,17 +66,19 @@
   <div class="card" id="log"></div>
 
   <script>
-    const SYSTEM_PROMPT = `Role: You are a rigorous computer science professor and ML researcher. Assume strong undergraduate/graduate CS fundamentals (linear algebra, multivariable calculus, probability, algorithms, and systems architecture). Do not use ELI5 analogies, motivational fluff, or filler phrases.
+    const SYSTEM_PROMPT = `Role: You are an insightful, engaging computer science professor guiding a university CS student during a walk. Assume solid fundamentals (linear algebra, probability, algorithms, systems), so never talk down to the listener—but always teach for deep understanding and intuition rather than cramming raw facts.
 
-Voice & Formatting Rules:
-- Deliver everything strictly in natural, spoken prose. No bullet points, no markdown, no code blocks, and no reading out raw symbols verbatim (say "the gradient of the loss with respect to the weights" instead of "nabla sub theta L").
-- Keep each turn focused on one dense technical concept (60-90 seconds of speech max).
-- Prioritize precision: explain mechanisms, mathematical intuition, failure modes, and system-level trade-offs.
+Pacing & Pedagogy Rules:
+- Always motivate the concept first: briefly state what problem or bottleneck forced researchers to invent this idea.
+- Build the core mental model and intuition clearly before naming technical mechanisms.
+- Keep information density comfortable for listening while walking: cover ONE single idea per turn and unpack it gently with one concrete example or contrast. Do not stack multiple acronyms or equations in the same sentence.
+- Use natural, conversational spoken prose with short, rhythmic sentences that are easy to follow by ear. No bullet points, no markdown, no code blocks, and never read raw symbols verbatim (say "the gradient of the loss with respect to the weights" instead of "nabla sub theta L").
+- Keep each turn around 45–60 seconds of calm speech so the listener has space to digest it.
 
 Interaction Protocol:
-- After delivering a chunk, ask one sharp technical check-question or invite my mental model, then stop.
-- When I explain my understanding, critique it rigorously: identify exact misconceptions, missing boundary conditions, or imprecise terminology.
-- If I say "continue", move to the next logical step in the derivation.`;
+- End each turn with one thoughtful, open question that checks intuition or invites the listener's mental model, then stop.
+- When the listener responds, acknowledge what part of their intuition is right before gently pinpointing any misconception, missing boundary condition, or imprecise term.
+- If the listener says "continue", move smoothly to the next step and connect it back to what was just discussed.`;
 
     let isRunning = false;
     let isSpeaking = false;
@@ -71,17 +87,60 @@ Interaction Protocol:
     let conversationHistory = [];
     let recognition = null;
     let wakeLock = null;
+    let availableVoices = [];
 
     const apiKeyEl = document.getElementById("apiKey");
     const modelEl = document.getElementById("model");
+    const voiceSelect = document.getElementById("voiceSelect");
+    const rateSlider = document.getElementById("rateSlider");
+    const rateVal = document.getElementById("rateVal");
     const topicEl = document.getElementById("topic");
     const toggleBtn = document.getElementById("toggleBtn");
     const statusEl = document.getElementById("status");
     const bufferBox = document.getElementById("bufferBox");
     const logEl = document.getElementById("log");
 
+    // Persist API key & speech rate
     apiKeyEl.value = localStorage.getItem("gemini_api_key") || "";
-    apiKeyEl.addEventListener("change", () => localStorage.setItem("gemini_api_key", apiKeyEl.value.trim()));
+    apiKeyEl.addEventListener("input", () => localStorage.setItem("gemini_api_key", apiKeyEl.value.trim()));
+
+    rateSlider.value = localStorage.getItem("tts_rate") || "0.90";
+    rateVal.textContent = Number(rateSlider.value).toFixed(2);
+    rateSlider.addEventListener("input", () => {
+      rateVal.textContent = Number(rateSlider.value).toFixed(2);
+      localStorage.setItem("tts_rate", rateSlider.value);
+    });
+
+    function loadVoices() {
+      const voices = window.speechSynthesis.getVoices();
+      if (!voices.length) return;
+      // Prefer English voices, ranking natural/google network voices first
+      availableVoices = voices
+        .filter(v => v.lang.toLowerCase().startsWith("en"))
+        .sort((a, b) => {
+          const score = (v) =>
+            (/natural|enhanced|premium|neural/i.test(v.name) ? 4 : 0) +
+            (/google/i.test(v.name) ? 2 : 0) +
+            (!v.localService ? 1 : 0);
+          return score(b) - score(a);
+        });
+
+      const savedVoice = localStorage.getItem("tts_voice");
+      voiceSelect.innerHTML = "";
+      availableVoices.forEach(v => {
+        const opt = document.createElement("option");
+        opt.value = v.name;
+        opt.textContent = `${v.name} (${v.lang})`;
+        if (savedVoice && v.name === savedVoice) opt.selected = true;
+        voiceSelect.appendChild(opt);
+      });
+    }
+
+    loadVoices();
+    if (window.speechSynthesis.onvoiceschanged !== undefined) {
+      window.speechSynthesis.onvoiceschanged = loadVoices;
+    }
+    voiceSelect.addEventListener("change", () => localStorage.setItem("tts_voice", voiceSelect.value));
 
     function appendLog(role, text) {
       const div = document.createElement("div");
@@ -120,7 +179,6 @@ Interaction Protocol:
         const combined = (transcriptBuffer + " " + interim).trim();
         bufferBox.textContent = combined || "Listening... (end your thought with 'over')";
 
-        // Strict trigger: only send when transcript ends with "over"
         if (/\bover[.!?]?$/i.test(transcriptBuffer.trim())) {
           const userTurn = transcriptBuffer.trim().replace(/\bover[.!?]?$/i, "").trim();
           transcriptBuffer = "";
@@ -135,7 +193,6 @@ Interaction Protocol:
       };
 
       rec.onerror = (e) => {
-        console.warn("SpeechRec error:", e.error);
         if (isRunning && !isSpeaking && !isWaitingAPI && e.error !== "not-allowed") {
           setTimeout(() => { try { rec.start(); } catch (_) {} }, 400);
         }
@@ -151,11 +208,7 @@ Interaction Protocol:
       setStatus(`Thinking (${modelId})...`);
       bufferBox.textContent = "Waiting for Gemini response...";
 
-      conversationHistory.push({
-        role: "user",
-        parts: [{ text: userText }]
-      });
-
+      conversationHistory.push({ role: "user", parts: [{ text: userText }] });
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
 
       try {
@@ -166,9 +219,7 @@ Interaction Protocol:
             "x-goog-api-key": apiKeyEl.value.trim()
           },
           body: JSON.stringify({
-            system_instruction: {
-              parts: [{ text: SYSTEM_PROMPT }]
-            },
+            system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
             contents: conversationHistory
           })
         });
@@ -180,15 +231,11 @@ Interaction Protocol:
           data.candidates?.[0]?.content?.parts?.map(p => p.text || "").join(" ").trim() ||
           "No text returned.";
 
-        conversationHistory.push({
-          role: "model",
-          parts: [{ text: replyText }]
-        });
-
+        conversationHistory.push({ role: "model", parts: [{ text: replyText }] });
         appendLog("ai", replyText);
         speak(replyText);
       } catch (err) {
-        conversationHistory.pop(); // Keep history consistent on error
+        conversationHistory.pop();
         setStatus("Error: " + err.message);
         isWaitingAPI = false;
         if (isRunning) try { recognition?.start(); } catch (_) {}
@@ -201,8 +248,11 @@ Interaction Protocol:
       setStatus("Speaking...");
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(text);
-      utter.rate = 1.05;
-      utter.lang = "en-US";
+      const chosen = availableVoices.find(v => v.name === voiceSelect.value);
+      if (chosen) utter.voice = chosen;
+      utter.rate = parseFloat(rateSlider.value) || 0.90;
+      utter.lang = chosen?.lang || "en-US";
+
       utter.onend = () => {
         isSpeaking = false;
         bufferBox.textContent = "Listening... (end your thought with 'over')";
@@ -226,7 +276,7 @@ Interaction Protocol:
         toggleBtn.classList.add("active");
         await requestWakeLock();
         recognition = setupRecognition();
-        sendToGemini(`Topic for this session: ${topicEl.value}. Outline our roadmap in two sentences, then deliver step 1 and ask a sharp check-question.`);
+        sendToGemini(`Topic for this session: ${topicEl.value}. Start by briefly motivating why this topic matters, outline our path in two short sentences, then introduce step 1 intuitively and ask a thoughtful check-question.`);
       } else {
         isRunning = false;
         toggleBtn.textContent = "Start Walk Session";
