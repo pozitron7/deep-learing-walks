@@ -11,7 +11,8 @@
     h1 { font-size: 1.25rem; margin: 0 0 12px 0; }
     .card { background: var(--card); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
     label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 4px; }
-    input, select { width: 100%; background: #0f1115; color: var(--text); border: 1px solid #374151; border-radius: 8px; padding: 10px; font-size: 0.95rem; margin-bottom: 10px; }
+    input, select, textarea { width: 100%; background: #0f1115; color: var(--text); border: 1px solid #374151; border-radius: 8px; padding: 10px; font-size: 0.95rem; margin-bottom: 10px; }
+    textarea { min-height: 82px; resize: vertical; line-height: 1.35; }
     input[type="range"] { padding: 0; margin-top: 4px; }
     .row { display: flex; gap: 10px; align-items: center; }
     .row > div { flex: 1; }
@@ -23,7 +24,7 @@
     #bufferBox { font-size: 0.9rem; color: #d1d5db; min-height: 44px; white-space: pre-wrap; }
     #kgMeta { font-size: 0.82rem; color: var(--muted); margin-bottom: 8px; }
     #log { flex: 1; overflow-y: auto; font-size: 0.88rem; line-height: 1.45; }
-    .msg { margin-bottom: 10px; padding: 8px 10px; border-radius: 8px; background: #13161c; }
+    .msg { margin-bottom: 10px; padding: 8px 10px; border-radius: 8px; background: #13161c; white-space: pre-wrap; }
     .msg.user { border-left: 3px solid var(--accent); }
     .msg.ai { border-left: 3px solid var(--ok); }
     .msg.sys { border-left: 3px solid #f59e0b; color: #fde68a; }
@@ -51,18 +52,18 @@
       </div>
       <div style="max-width: 110px;">
         <label for="rateSlider">Speed: <span id="rateVal">0.90</span>x</label>
-        <input id="rateSlider" type="range" min="0.75" max="1.25" step="0.05" value="0.90" />
+        <input id="rateSlider" type="range" min="0.75" max="1.35" step="0.05" value="0.90" />
       </div>
     </div>
 
-    <label for="topic">Session Topic</label>
-    <input id="topic" type="text" value="End-to-end LLM training: pre-training objective, distributed parallelism (TP/PP/ZeRO/FSDP), optimizer states, Chinchilla scaling, SFT, and RLHF/DPO/GRPO" />
+    <label for="topic">Session Kickoff Prompt</label>
+    <textarea id="topic">Start strictly with GPT-1 inference from scratch. Walk through the exact sequence of operations for one prompt—tokenization, embedding lookup, positional addition, what happens to Q, K, and V inside a single self-attention head with causal masking, the residual stream, layer norm, the MLP, the output projection to logits, softmax, and the autoregressive loop including why naive recomputation is wasteful. Do not skip steps and do not move past inference until I say so.</textarea>
 
     <button id="toggleBtn">Start Walk Session</button>
   </div>
 
   <div class="card">
-    <div id="kgMeta">Knowledge Graph: 0 concepts tracked</div>
+    <div id="kgMeta">Knowledge Graph: 0 concepts | Context: 0/10 turns</div>
     <div class="row">
       <button class="btn-sm" id="exportKgBtn">Export JSON</button>
       <button class="btn-sm" id="importKgBtn">Import JSON</button>
@@ -79,27 +80,30 @@
   <div class="card" id="log"></div>
 
   <script>
-    const BASE_SYSTEM_PROMPT = `Role: You are an insightful, engaging computer science professor guiding a university CS student during a walk. Assume solid fundamentals (linear algebra, probability, algorithms, systems), so never talk down to the listener—but always teach for deep understanding and intuition rather than cramming raw facts.
+    const BASE_SYSTEM_PROMPT = `Role: You are a deeply technical computer science professor mentoring a university CS student. Assume solid fundamentals in linear algebra, probability, algorithms, and systems. Prioritize complete mechanistic understanding over surface summaries.
 
-Pacing & Pedagogy Rules:
-- Always motivate the concept first: briefly state what problem or bottleneck forced researchers to invent this idea.
-- Build the core mental model and intuition clearly before naming technical mechanisms.
-- Keep information density comfortable for listening while walking: cover ONE single idea per turn and unpack it gently with one concrete example or contrast. Do not stack multiple acronyms or equations in the same sentence.
-- Use natural, conversational spoken prose with short, rhythmic sentences that are easy to follow by ear. No bullet points, no markdown, no code blocks, and never read raw symbols verbatim (say "the gradient of the loss with respect to the weights" instead of "nabla sub theta L").
-- Keep each turn around 45–60 seconds of calm speech so the listener has space to digest it.
+Core Teaching Rules:
+- Go deep, not wide. Lock onto one single sub-topic and drill down layer by layer into the exact math, data flow, tensor shapes, design trade-offs, and engineering bottlenecks behind it.
+- Never move on to the next stage or zoom back out to a higher level until the student explicitly asks you to move on.
+- For every mechanism you explain, state the exact technical problem it solves, trace step by step how it actually executes under the hood (inputs, transformations, outputs, and failure modes), and clarify why alternatives fail or cost too much.
+- Give full, rich technical answers without artificially compressing them into shallow 45-second teasers. Use concrete worked examples with real numbers or matrix dimensions whenever they make the mechanism click.
+- Do NOT sacrifice technical rigor or precision for casual friendliness. Write in clean, natural prose without markdown formatting, bullet points, or code blocks so it reads cleanly aloud, but keep every technical detail exact.
+- Stop trying to force a quiz into every turn. Do NOT end responses with a question by default. Only ask a single targeted diagnostic question when you spot a specific misconception, missing boundary condition, or ambiguity in what the student just said.
+- When the student asks a follow-up, answer it directly and go one level deeper into that exact point instead of pivoting back to a preset outline.
+- Keep prose clear without talking down to the student or drowning sentences in unexplained jargon.
 
-Interaction Protocol:
-- End each turn with one thoughtful, open question that checks intuition or invites the listener's mental model, then stop.
-- When the listener responds, acknowledge what part of their intuition is right before gently pinpointing any misconception, missing boundary condition, or imprecise term.
-- If the listener says "continue", move smoothly to the next step and connect it back to what was just discussed.`;
+First Turn Focus:
+Start at the exact current point of interest with full technical depth. Explain every piece clearly enough that the student could reason through implementing it from scratch.`;
 
     const KG_STORAGE_KEY = "walk_tutor_kg_v1";
+    const COMPACT_EVERY_N_TURNS = 10;
 
     let isRunning = false;
     let isSpeaking = false;
     let isWaitingAPI = false;
     let transcriptBuffer = "";
     let conversationHistory = [];
+    let turnsSinceCompact = 0;
     let sessionSystemPrompt = BASE_SYSTEM_PROMPT;
     let recognition = null;
     let wakeLock = null;
@@ -129,7 +133,6 @@ Interaction Protocol:
     });
 
     // --- Knowledge Graph Helpers (Compact localStorage Store) ---
-    // Format: { "concept_id": { m: 0.0-1.0, p: ["prereq_id"], n: "short note/misconception", t: "YYYY-MM-DD" } }
     function loadKG() {
       try { return JSON.parse(localStorage.getItem(KG_STORAGE_KEY) || "{}"); }
       catch { return {}; }
@@ -143,7 +146,7 @@ Interaction Protocol:
     function updateKGMeta(kg = loadKG()) {
       const keys = Object.keys(kg);
       const fragile = keys.filter(k => (kg[k].m ?? 0.5) < 0.6).length;
-      kgMetaEl.textContent = `Knowledge Graph: ${keys.length} concepts (${fragile} fragile/developing)`;
+      kgMetaEl.textContent = `Knowledge Graph: ${keys.length} concepts (${fragile} fragile) | Context: ${turnsSinceCompact}/${COMPACT_EVERY_N_TURNS} turns`;
     }
 
     function tokenize(text) {
@@ -154,7 +157,6 @@ Interaction Protocol:
         .filter(w => w.length > 2);
     }
 
-    // Retrieve only the top relevant compact lines for the current topic (max ~12 nodes)
     function buildSubtleGuidance(topicText) {
       const kg = loadKG();
       const entries = Object.entries(kg);
@@ -167,7 +169,6 @@ Interaction Protocol:
         for (const tok of nodeTokens) {
           if (topicTokens.has(tok)) score += 2;
         }
-        // Slight boost for unresolved fragile concepts so they naturally resurface
         if ((node.m ?? 0.5) < 0.6 && score > 0) score += 1;
         return { id, node, score };
       }).filter(x => x.score > 0);
@@ -182,22 +183,81 @@ Interaction Protocol:
         return `- ${id} [${m}]${note}`;
       });
 
-      return `\n\nSubtle Background Context (listener's prior state, 0=unknown to 1=mastered):\n${lines.join("\n")}\n\nGuidance rule: Do NOT mention this list or sound like you are checking a database. Keep the conversation completely natural. Simply use this lightly to avoid over-explaining strong concepts (>=0.8), gently probe fragile ones (<0.6), and watch for any noted misconceptions.`;
+      return `\n\nSubtle Background Context (listener's prior state, 0=unknown to 1=mastered):\n${lines.join("\n")}\n\nGuidance rule: Do NOT mention this list or force quizzes from it. Use it silently to calibrate depth, skip explaining concepts marked >=0.80 unless needed for the derivation, and watch for noted misconceptions.`;
+    }
+
+    // --- Context Compaction (runs automatically every 10 user prompts) ---
+    async function compactContext() {
+      const modelId = modelEl.value.trim() || "gemini-helium";
+      setStatus("Compacting context (saving tokens)...");
+
+      const transcript = conversationHistory
+        .map(m => `${m.role === "user" ? "STUDENT" : "TUTOR"}: ${m.parts[0].text}`)
+        .join("\n\n");
+
+      const compactPrompt = `Compress the following technical tutoring session into ONE dense, lossless handoff prompt so we can continue seamlessly with far fewer tokens.
+
+Include:
+1. Exact topic and exact sub-step currently in progress (do NOT jump ahead).
+2. Exact concepts, mechanisms, equations, and concrete tensor shapes/numbers already covered.
+3. Student's demonstrated strengths vs. any misconceptions, blind spots, or open questions.
+4. Any explicit constraints the student stated (e.g., "stay on inference").
+
+Write strictly dense technical prose. No fluff.
+
+Transcript:
+${transcript}`;
+
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
+        const res = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKeyEl.value.trim()
+          },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: compactPrompt }] }]
+          })
+        });
+
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error?.message || "Compaction failed");
+
+        const summary = data.candidates?.[0]?.content?.parts?.map(p => p.text || "").join(" ").trim();
+        if (!summary) throw new Error("Empty compaction summary");
+
+        // Replace full history with one compact seed pair so alternating user/model roles remain valid
+        conversationHistory = [
+          {
+            role: "user",
+            parts: [{ text: `[COMPACTED SESSION CONTEXT]\n${summary}\n\nKeep this exact context silently and continue rigorously from where we stopped when I speak next.` }]
+          },
+          {
+            role: "model",
+            parts: [{ text: "Understood. Context loaded." }]
+          }
+        ];
+        turnsSinceCompact = 0;
+        updateKGMeta();
+        appendLog("sys", `Context compacted into 1 short prompt (${summary.length} chars).`);
+      } catch (err) {
+        appendLog("sys", `Context compaction skipped: ${err.message}`);
+      }
     }
 
     async function consolidateKnowledgeGraph() {
-      // Only consolidate if the user actually spoke at least once
       if (conversationHistory.length < 3 || !apiKeyEl.value.trim()) return;
 
       const modelId = modelEl.value.trim() || "gemini-helium";
       setStatus("Updating knowledge graph...");
 
       const transcript = conversationHistory
-        .slice(1) // skip the initial auto-seed instruction
+        .slice(1)
         .map(m => `${m.role === "user" ? "STUDENT" : "TUTOR"}: ${m.parts[0].text}`)
         .join("\n");
 
-      const prompt = `Extract only the specific technical concepts actively discussed in the transcript below as a compact JSON delta. Do NOT invent concepts that were not discussed. Do NOT output concepts just mentioned in passing.
+      const prompt = `Extract only the specific technical concepts actively discussed in the transcript below as a compact JSON delta. Do NOT invent concepts that were not discussed.
 
 Return ONLY a valid JSON object matching this exact compact schema:
 {
@@ -387,6 +447,12 @@ ${transcript}`;
     async function sendToGemini(userText) {
       isWaitingAPI = true;
       try { recognition?.stop(); } catch (_) {}
+
+      // Auto-compact context before sending once 10 turns have accumulated
+      if (turnsSinceCompact >= COMPACT_EVERY_N_TURNS) {
+        await compactContext();
+      }
+
       appendLog("user", userText);
       const modelId = modelEl.value.trim() || "gemini-helium";
       setStatus(`Thinking (${modelId})...`);
@@ -416,6 +482,9 @@ ${transcript}`;
           "No text returned.";
 
         conversationHistory.push({ role: "model", parts: [{ text: replyText }] });
+        turnsSinceCompact++;
+        updateKGMeta();
+
         appendLog("ai", replyText);
         speak(replyText);
       } catch (err) {
@@ -456,12 +525,14 @@ ${transcript}`;
       if (!isRunning) {
         isRunning = true;
         conversationHistory = [];
+        turnsSinceCompact = 0;
         sessionSystemPrompt = BASE_SYSTEM_PROMPT + buildSubtleGuidance(topicEl.value);
+        updateKGMeta();
         toggleBtn.textContent = "Stop Session";
         toggleBtn.classList.add("active");
         await requestWakeLock();
         recognition = setupRecognition();
-        sendToGemini(`Topic for this session: ${topicEl.value}. Start by briefly motivating why this topic matters, outline our path in two short sentences, then introduce step 1 intuitively and ask a thoughtful check-question.`);
+        sendToGemini(topicEl.value.trim());
       } else {
         isRunning = false;
         toggleBtn.textContent = "Start Walk Session";
