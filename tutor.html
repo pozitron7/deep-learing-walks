@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Deep Tech Walk Tutor (Gemini Helium)</title>
   <style>
-    :root { --bg: #0f1115; --card: #1a1d24; --accent: #3b82f6; --danger: #ef4444; --text: #f3f4f6; --muted: #9ca3af; }
+    :root { --bg: #0f1115; --card: #1a1d24; --accent: #3b82f6; --danger: #ef4444; --ok: #10b981; --text: #f3f4f6; --muted: #9ca3af; }
     * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
     body { margin: 0; padding: 16px; background: var(--bg); color: var(--text); display: flex; flex-direction: column; min-height: 100vh; }
     h1 { font-size: 1.25rem; margin: 0 0 12px 0; }
@@ -15,15 +15,18 @@
     input[type="range"] { padding: 0; margin-top: 4px; }
     .row { display: flex; gap: 10px; align-items: center; }
     .row > div { flex: 1; }
-    button { width: 100%; padding: 16px; border: none; border-radius: 12px; font-size: 1.1rem; font-weight: 600; cursor: pointer; }
+    button { width: 100%; padding: 15px; border: none; border-radius: 12px; font-size: 1.05rem; font-weight: 600; cursor: pointer; }
+    .btn-sm { padding: 9px 10px; font-size: 0.85rem; border-radius: 8px; background: #262b36; color: var(--text); border: 1px solid #374151; }
     #toggleBtn { background: var(--accent); color: white; }
     #toggleBtn.active { background: var(--danger); }
     #status { font-weight: 600; color: #60a5fa; margin-bottom: 6px; font-size: 0.95rem; }
     #bufferBox { font-size: 0.9rem; color: #d1d5db; min-height: 44px; white-space: pre-wrap; }
+    #kgMeta { font-size: 0.82rem; color: var(--muted); margin-bottom: 8px; }
     #log { flex: 1; overflow-y: auto; font-size: 0.88rem; line-height: 1.45; }
     .msg { margin-bottom: 10px; padding: 8px 10px; border-radius: 8px; background: #13161c; }
     .msg.user { border-left: 3px solid var(--accent); }
-    .msg.ai { border-left: 3px solid #10b981; }
+    .msg.ai { border-left: 3px solid var(--ok); }
+    .msg.sys { border-left: 3px solid #f59e0b; color: #fde68a; }
   </style>
 </head>
 <body>
@@ -59,6 +62,16 @@
   </div>
 
   <div class="card">
+    <div id="kgMeta">Knowledge Graph: 0 concepts tracked</div>
+    <div class="row">
+      <button class="btn-sm" id="exportKgBtn">Export JSON</button>
+      <button class="btn-sm" id="importKgBtn">Import JSON</button>
+      <button class="btn-sm" id="clearKgBtn">Clear Graph</button>
+    </div>
+    <input id="importFile" type="file" accept="application/json" style="display:none;" />
+  </div>
+
+  <div class="card">
     <div id="status">Idle — tap Start and say your thought ending with "over"</div>
     <div id="bufferBox">Transcript buffer will appear here...</div>
   </div>
@@ -66,7 +79,7 @@
   <div class="card" id="log"></div>
 
   <script>
-    const SYSTEM_PROMPT = `Role: You are an insightful, engaging computer science professor guiding a university CS student during a walk. Assume solid fundamentals (linear algebra, probability, algorithms, systems), so never talk down to the listener—but always teach for deep understanding and intuition rather than cramming raw facts.
+    const BASE_SYSTEM_PROMPT = `Role: You are an insightful, engaging computer science professor guiding a university CS student during a walk. Assume solid fundamentals (linear algebra, probability, algorithms, systems), so never talk down to the listener—but always teach for deep understanding and intuition rather than cramming raw facts.
 
 Pacing & Pedagogy Rules:
 - Always motivate the concept first: briefly state what problem or bottleneck forced researchers to invent this idea.
@@ -80,11 +93,14 @@ Interaction Protocol:
 - When the listener responds, acknowledge what part of their intuition is right before gently pinpointing any misconception, missing boundary condition, or imprecise term.
 - If the listener says "continue", move smoothly to the next step and connect it back to what was just discussed.`;
 
+    const KG_STORAGE_KEY = "walk_tutor_kg_v1";
+
     let isRunning = false;
     let isSpeaking = false;
     let isWaitingAPI = false;
     let transcriptBuffer = "";
     let conversationHistory = [];
+    let sessionSystemPrompt = BASE_SYSTEM_PROMPT;
     let recognition = null;
     let wakeLock = null;
     let availableVoices = [];
@@ -98,6 +114,7 @@ Interaction Protocol:
     const toggleBtn = document.getElementById("toggleBtn");
     const statusEl = document.getElementById("status");
     const bufferBox = document.getElementById("bufferBox");
+    const kgMetaEl = document.getElementById("kgMeta");
     const logEl = document.getElementById("log");
 
     // Persist API key & speech rate
@@ -111,10 +128,176 @@ Interaction Protocol:
       localStorage.setItem("tts_rate", rateSlider.value);
     });
 
+    // --- Knowledge Graph Helpers (Compact localStorage Store) ---
+    // Format: { "concept_id": { m: 0.0-1.0, p: ["prereq_id"], n: "short note/misconception", t: "YYYY-MM-DD" } }
+    function loadKG() {
+      try { return JSON.parse(localStorage.getItem(KG_STORAGE_KEY) || "{}"); }
+      catch { return {}; }
+    }
+
+    function saveKG(kg) {
+      localStorage.setItem(KG_STORAGE_KEY, JSON.stringify(kg));
+      updateKGMeta(kg);
+    }
+
+    function updateKGMeta(kg = loadKG()) {
+      const keys = Object.keys(kg);
+      const fragile = keys.filter(k => (kg[k].m ?? 0.5) < 0.6).length;
+      kgMetaEl.textContent = `Knowledge Graph: ${keys.length} concepts (${fragile} fragile/developing)`;
+    }
+
+    function tokenize(text) {
+      return (text || "")
+        .toLowerCase()
+        .replace(/[^a-z0-9\s_-]/g, " ")
+        .split(/[\s_-]+/)
+        .filter(w => w.length > 2);
+    }
+
+    // Retrieve only the top relevant compact lines for the current topic (max ~12 nodes)
+    function buildSubtleGuidance(topicText) {
+      const kg = loadKG();
+      const entries = Object.entries(kg);
+      if (!entries.length) return "";
+
+      const topicTokens = new Set(tokenize(topicText));
+      const scored = entries.map(([id, node]) => {
+        const nodeTokens = tokenize(`${id} ${(node.p || []).join(" ")} ${node.n || ""}`);
+        let score = 0;
+        for (const tok of nodeTokens) {
+          if (topicTokens.has(tok)) score += 2;
+        }
+        // Slight boost for unresolved fragile concepts so they naturally resurface
+        if ((node.m ?? 0.5) < 0.6 && score > 0) score += 1;
+        return { id, node, score };
+      }).filter(x => x.score > 0);
+
+      scored.sort((a, b) => b.score - a.score);
+      const top = scored.slice(0, 12);
+      if (!top.length) return "";
+
+      const lines = top.map(({ id, node }) => {
+        const m = typeof node.m === "number" ? node.m.toFixed(2) : "0.50";
+        const note = node.n ? `: ${node.n}` : "";
+        return `- ${id} [${m}]${note}`;
+      });
+
+      return `\n\nSubtle Background Context (listener's prior state, 0=unknown to 1=mastered):\n${lines.join("\n")}\n\nGuidance rule: Do NOT mention this list or sound like you are checking a database. Keep the conversation completely natural. Simply use this lightly to avoid over-explaining strong concepts (>=0.8), gently probe fragile ones (<0.6), and watch for any noted misconceptions.`;
+    }
+
+    async function consolidateKnowledgeGraph() {
+      // Only consolidate if the user actually spoke at least once
+      if (conversationHistory.length < 3 || !apiKeyEl.value.trim()) return;
+
+      const modelId = modelEl.value.trim() || "gemini-helium";
+      setStatus("Updating knowledge graph...");
+
+      const transcript = conversationHistory
+        .slice(1) // skip the initial auto-seed instruction
+        .map(m => `${m.role === "user" ? "STUDENT" : "TUTOR"}: ${m.parts[0].text}`)
+        .join("\n");
+
+      const prompt = `Extract only the specific technical concepts actively discussed in the transcript below as a compact JSON delta. Do NOT invent concepts that were not discussed. Do NOT output concepts just mentioned in passing.
+
+Return ONLY a valid JSON object matching this exact compact schema:
+{
+  "snake_case_concept_id": {
+    "m": 0.0 to 1.0 mastery estimate based strictly on student answers (do not raise mastery if student only said "continue" or "ok"),
+    "p": ["optional_prereq_id_1"],
+    "n": "max 14 words noting a specific misconception, missing link, or key strength observed"
+  }
+}
+
+Transcript:
+${transcript}`;
+
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
+        const res = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKeyEl.value.trim()
+          },
+          body: JSON.stringify({
+            generationConfig: { responseMimeType: "application/json" },
+            contents: [{ role: "user", parts: [{ text: prompt }] }]
+          })
+        });
+
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error?.message || "KG update error");
+        const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+        const delta = JSON.parse(rawText);
+
+        const kg = loadKG();
+        const today = new Date().toISOString().slice(0, 10);
+        let updatedCount = 0;
+
+        for (const [id, info] of Object.entries(delta)) {
+          if (!info || typeof info !== "object") continue;
+          const cleanId = id.toLowerCase().replace(/[^a-z0-9_]/g, "_").replace(/_+/g, "_");
+          const prev = kg[cleanId] || {};
+          kg[cleanId] = {
+            m: typeof info.m === "number" ? Math.max(0, Math.min(1, info.m)) : (prev.m ?? 0.5),
+            p: Array.isArray(info.p) && info.p.length ? info.p.slice(0, 4) : (prev.p || []),
+            n: typeof info.n === "string" && info.n.trim() ? info.n.trim().slice(0, 140) : (prev.n || ""),
+            t: today
+          };
+          updatedCount++;
+        }
+
+        saveKG(kg);
+        appendLog("sys", `Saved ${updatedCount} concept update(s) to Knowledge Graph.`);
+      } catch (err) {
+        appendLog("sys", `Knowledge Graph update skipped: ${err.message}`);
+      }
+    }
+
+    // Export / Import / Clear controls
+    document.getElementById("exportKgBtn").addEventListener("click", () => {
+      const blob = new Blob([JSON.stringify(loadKG(), null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `knowledge_graph_${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    });
+
+    document.getElementById("importKgBtn").addEventListener("click", () => {
+      document.getElementById("importFile").click();
+    });
+
+    document.getElementById("importFile").addEventListener("change", (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const imported = JSON.parse(reader.result);
+          const merged = { ...loadKG(), ...imported };
+          saveKG(merged);
+          appendLog("sys", `Imported knowledge graph (${Object.keys(merged).length} total concepts).`);
+        } catch {
+          alert("Invalid JSON file.");
+        }
+      };
+      reader.readAsText(file);
+    });
+
+    document.getElementById("clearKgBtn").addEventListener("click", () => {
+      if (confirm("Delete all stored knowledge graph nodes from this browser?")) {
+        saveKG({});
+        appendLog("sys", "Knowledge Graph cleared.");
+      }
+    });
+
+    updateKGMeta();
+
+    // --- Voice & Speech Setup ---
     function loadVoices() {
       const voices = window.speechSynthesis.getVoices();
       if (!voices.length) return;
-      // Prefer English voices, ranking natural/google network voices first
       availableVoices = voices
         .filter(v => v.lang.toLowerCase().startsWith("en"))
         .sort((a, b) => {
@@ -145,7 +328,8 @@ Interaction Protocol:
     function appendLog(role, text) {
       const div = document.createElement("div");
       div.className = `msg ${role}`;
-      div.textContent = (role === "user" ? "You: " : "Tutor: ") + text;
+      const prefix = role === "user" ? "You: " : role === "ai" ? "Tutor: " : "";
+      div.textContent = prefix + text;
       logEl.prepend(div);
     }
 
@@ -219,7 +403,7 @@ Interaction Protocol:
             "x-goog-api-key": apiKeyEl.value.trim()
           },
           body: JSON.stringify({
-            system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
+            system_instruction: { parts: [{ text: sessionSystemPrompt }] },
             contents: conversationHistory
           })
         });
@@ -272,6 +456,7 @@ Interaction Protocol:
       if (!isRunning) {
         isRunning = true;
         conversationHistory = [];
+        sessionSystemPrompt = BASE_SYSTEM_PROMPT + buildSubtleGuidance(topicEl.value);
         toggleBtn.textContent = "Stop Session";
         toggleBtn.classList.add("active");
         await requestWakeLock();
@@ -284,6 +469,7 @@ Interaction Protocol:
         window.speechSynthesis.cancel();
         try { recognition?.stop(); } catch (_) {}
         if (wakeLock) { await wakeLock.release(); wakeLock = null; }
+        await consolidateKnowledgeGraph();
         setStatus("Session stopped.");
       }
     });
