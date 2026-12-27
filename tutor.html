@@ -495,28 +495,133 @@ ${transcript}`;
       }
     }
 
-    function speak(text) {
-      isWaitingAPI = false;
-      isSpeaking = true;
-      setStatus("Speaking...");
-      window.speechSynthesis.cancel();
-      const utter = new SpeechSynthesisUtterance(text);
+    let speechQueue = [];
+    let currentUtterance = null; // Prevents Chrome GC from killing audio mid-sentence
+    let speechTimer = null;
+    let speechSessionId = 0;
+
+    function clearSpeechTimers() {
+      if (speechTimer) {
+        clearTimeout(speechTimer);
+        speechTimer = null;
+      }
+    }
+
+    function chunkTextForTTS(text, maxLen = 180) {
+      const normalized = (text || "").replace(/\s+/g, " ").trim();
+      if (!normalized) return [];
+
+      // Split cleanly on sentence boundaries first
+      const sentences = normalized.match(/[^.!?]+[.!?]+|[^.!?]+$/g) || [normalized];
+      const chunks = [];
+      let current = "";
+
+      for (const s of sentences) {
+        const trimmed = s.trim();
+        if (!trimmed) continue;
+
+        if ((current + " " + trimmed).trim().length <= maxLen) {
+          current = (current + " " + trimmed).trim();
+        } else {
+          if (current) chunks.push(current);
+          if (trimmed.length <= maxLen) {
+            current = trimmed;
+          } else {
+            // Hard-split any single run-on sentence on spaces
+            const words = trimmed.split(/\s+/);
+            current = "";
+            for (const w of words) {
+              if ((current + " " + w).trim().length <= maxLen) {
+                current = (current + " " + w).trim();
+              } else {
+                if (current) chunks.push(current);
+                current = w;
+              }
+            }
+          }
+        }
+      }
+      if (current) chunks.push(current);
+      return chunks;
+    }
+
+    function finishSpeaking() {
+      clearSpeechTimers();
+      isSpeaking = false;
+      currentUtterance = null;
+      speechQueue = [];
+      if (isRunning) {
+        bufferBox.textContent = "Listening... (end your thought with 'over')";
+        setStatus("Listening (say 'over' when done)");
+        speechTimer = setTimeout(() => {
+          if (isRunning && !isSpeaking && !isWaitingAPI) {
+            try { recognition?.start(); } catch (_) {}
+          }
+        }, 250);
+      }
+    }
+
+    function speakNextChunk(sessionId) {
+      if (sessionId !== speechSessionId || !isRunning || speechQueue.length === 0) {
+        if (sessionId === speechSessionId) finishSpeaking();
+        return;
+      }
+
+      const chunk = speechQueue.shift();
+      const utter = new SpeechSynthesisUtterance(chunk);
+      currentUtterance = utter;
+
       const chosen = availableVoices.find(v => v.name === voiceSelect.value);
       if (chosen) utter.voice = chosen;
       utter.rate = parseFloat(rateSlider.value) || 0.90;
       utter.lang = chosen?.lang || "en-US";
 
       utter.onend = () => {
-        isSpeaking = false;
-        bufferBox.textContent = "Listening... (end your thought with 'over')";
-        setStatus("Listening (say 'over' when done)");
-        if (isRunning) try { recognition?.start(); } catch (_) {}
+        if (sessionId !== speechSessionId || utter !== currentUtterance) return;
+        if (!isRunning) return finishSpeaking();
+        // Tiny gap keeps Android TTS queue stable
+        speechTimer = setTimeout(() => speakNextChunk(sessionId), 60);
       };
-      utter.onerror = () => {
-        isSpeaking = false;
-        if (isRunning) try { recognition?.start(); } catch (_) {}
+
+      utter.onerror = (e) => {
+        if (sessionId !== speechSessionId || utter !== currentUtterance) return;
+        console.warn("TTS chunk error:", e.error);
+        if (!isRunning) return finishSpeaking();
+        speechTimer = setTimeout(() => speakNextChunk(sessionId), 60);
       };
-      window.speechSynthesis.speak(utter);
+
+      try {
+        window.speechSynthesis.resume();
+        window.speechSynthesis.speak(utter);
+      } catch (err) {
+        console.warn("TTS speak threw:", err);
+        finishSpeaking();
+      }
+    }
+
+    function speak(text) {
+      clearSpeechTimers();
+      speechSessionId++;
+      const sessionId = speechSessionId;
+
+      isWaitingAPI = false;
+      isSpeaking = true;
+      currentUtterance = null;
+      setStatus("Speaking...");
+      window.speechSynthesis.cancel();
+      speechQueue = chunkTextForTTS(text, 180);
+
+      if (!speechQueue.length) {
+        finishSpeaking();
+        return;
+      }
+
+      // Delay after cancel() so Android Chrome doesn't drop the first chunk
+      speechTimer = setTimeout(() => {
+        if (sessionId === speechSessionId && isRunning && isSpeaking) {
+          speakNextChunk(sessionId);
+        }
+      }, 150);
     }
 
     toggleBtn.addEventListener("click", async () => {
@@ -535,6 +640,11 @@ ${transcript}`;
         sendToGemini(topicEl.value.trim());
       } else {
         isRunning = false;
+        isSpeaking = false;
+        speechSessionId++;
+        clearSpeechTimers();
+        speechQueue = [];
+        currentUtterance = null;
         toggleBtn.textContent = "Start Walk Session";
         toggleBtn.classList.remove("active");
         window.speechSynthesis.cancel();
